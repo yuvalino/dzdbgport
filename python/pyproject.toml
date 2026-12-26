@@ -1,14 +1,26 @@
 [tool.poetry]
 name = "dzdbgport"
-version = "0.3.0"
+version = "0.4.0"
 description = "Unofficial DayZ debugging tool for VSCode and development package in Python."
 authors = ["Yuval <yuvalino@gmail.com>"]
 readme = "README.md"
+packages = [
+    { include = "dzdbgport.py" },
+    { include = "dzdbgport_mcp.py" },
+]
 
 [tool.poetry.dependencies]
 python = ">=3.12,<3.14"
 prompt-toolkit = "^3.0.51"
 websockets = "^15.0.1"
+mcp = { version = "^2.4.1", optional = true }
+
+[tool.poetry.extras]
+mcp = ["mcp"]
+
+[tool.poetry.scripts]
+dzdbgport = "dzdbgport:cli"
+dzdbgport-mcp = "dzdbgport_mcp:main"
 
 [tool.poetry.group.dev.dependencies]
 pyinstaller = "^6.13.0"
