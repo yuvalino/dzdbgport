@@ -21,37 +21,17 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.shortcuts import print_formatted_text
 
-# in recompilation our side sends this:
-
-# 0b 00 00 00
-# 00 00 00 00
-# 01 00 00 00
-# 70 5b dd 27 40 02 00 00
-# 2b 07 00 00
-
-# other side returns this log:
-# SCRIPT    (E): y/mounts/framework/scripts/4_World/entities/manbase/modded_playerbase.c(8): error: Unknown type 'PlayerBase'
-
-# then sends
-# 05 00 00 00
-# 00 00 00 00
-# 70 5b dd 27 40 02 00 00
-
-# then does a full data dump like earlier (that starts with 04 00 00 00 u32)
-
-# and then logs this:
-# SCRIPT       : ScriptDebugger: remote re-compilation was successful.
- 
-# then we send
-
-# 09 00 00 00
-# 00 00 00 00
-# 00 00 00 00
-# 08 00 00 00
-# 00 00 00 00
+# Wire format, as of DayZ 1.30 (all little-endian). The game connects to us.
+# Every message starts with u32 tag, u32 length. The game ignores the length of
+# tags it knows, and only fills it in for some of its own messages.
+#
+# Since 1.30 the game uses different ports, and most tags moved. Older versions
+# are not supported.
 
 
-DZDEBUGPORTS = [1000, 1001]
+DZDEBUGPORT_CLIENT = 1001
+DZDEBUGPORT_SERVER = 1002
+DZDEBUGPORTS = [DZDEBUGPORT_CLIENT, DZDEBUGPORT_SERVER]
 WSPORT = 28051
 LOGFILE = Path(".") / "dayzdebug.log"
 
@@ -60,7 +40,7 @@ PEERTYPE_SERVER = "S"
 
 
 # major/minor/hotfix
-VERSION = [0,3,0]
+VERSION = [0,4,0]
 
 
 task_prefix = ContextVar("task_prefix", default="")
@@ -333,9 +313,13 @@ PROTO_DZ_HELLO     = 0x1
 PROTO_DZ_EXIT      = 0x2
 PROTO_DZ_BLOCK     = 0x4
 PROTO_DZ_UNBLOCK   = 0x5
-PROTO_DZ_EXEC      = 0xA
-PROTO_DZ_RECOMPILE = 0xB
-PROTO_DZ_LOG       = 0x14
+PROTO_DZ_BREAK     = 0x6
+PROTO_DZ_VARIABLES = 0x7
+PROTO_DZ_EXECDONE  = 0x8
+PROTO_DZ_EXEC      = 0xB
+PROTO_DZ_RECOMPILE = 0xC
+PROTO_DZ_RESUME    = 0x15
+PROTO_DZ_LOG       = 0x18
 
 
 @dzmsg
@@ -394,9 +378,9 @@ class DZBlockLoadMsg(DZBaseMsg):
         block_id = await proto.readu64()
         filenames_count = await proto.readu32()
         pair_count = await proto.readu32()
-        assert 0x0 == await proto.readu32()
+        breakpoint_count = await proto.readu32()
 
-        logging.info(f"[RECV] [BLOCK    ] block_id={hex(block_id)} files={filenames_count} {pair_count=}")
+        logging.info(f"[RECV] [BLOCK    ] block_id={hex(block_id)} files={filenames_count} {pair_count=} {breakpoint_count=}")
 
         # Read filenames
         filenames = []
@@ -404,12 +388,9 @@ class DZBlockLoadMsg(DZBaseMsg):
             s = await proto.readcstr()
             filenames.append(s)
 
-        # Read pairs
-        pairs = []
-        for _ in range(pair_count):
-            a = await proto.readu32()
-            b = await proto.readu32()
-            pairs.append((a, b))
+        # Skip the line table (u32 code offset, u16 line, u16 file index)
+        # and the active breakpoints (u32 line table index)
+        await proto.readraw(8 * pair_count + 4 * breakpoint_count)
 
         return cls(block_id=block_id, filenames=filenames)
 
@@ -433,6 +414,70 @@ class DZBlockUnloadMsg(DZBaseMsg):
 
 @dzmsg
 @dataclass
+class DZBreakMsg(DZBaseMsg):
+    """The game is paused, and waits for us before running any further."""
+    tag = PROTO_DZ_BREAK
+
+    @classmethod
+    async def decode(cls, proto: DayZProtocol) -> DZBreakMsg:
+        await proto.readbuffer()  # call stack
+
+        logging.info(f"[RECV] [BREAK    ]")
+
+        return cls()
+
+
+@dzmsg
+@dataclass
+class DZVariablesMsg(DZBaseMsg):
+    tag = PROTO_DZ_VARIABLES
+
+    @classmethod
+    async def decode(cls, proto: DayZProtocol) -> DZVariablesMsg:
+        assert 0x0 == await proto.readu32()
+        count = await proto.readu32()
+        for _ in range(count):
+            # type, index, parent, frame, text length, watched, child count
+            header = await proto.readstruct("<7H")
+            await proto.readraw(header[4])
+
+        logging.info(f"[RECV] [VARIABLES] {count=}")
+
+        return cls()
+
+
+@dzmsg
+@dataclass
+class DZExecResultMsg(DZBaseMsg):
+    """Sent when the game is done with an exec, whether or not it compiled."""
+    tag = PROTO_DZ_EXECDONE
+    data: str
+
+    @classmethod
+    async def decode(cls, proto: DayZProtocol) -> DZExecResultMsg:
+        assert 0x0 == await proto.readu32()
+        data = await proto.readcstr()
+
+        logging.info(f"[RECV] [EXEC DONE] {data}")
+
+        return cls(data=data)
+
+
+@dzmsg
+@dataclass
+class DZResumeMsg(DZBaseMsg):
+    """Resumes a paused game. The game then disconnects, and reconnects shortly after."""
+    tag = PROTO_DZ_RESUME
+
+    async def encode(self, proto: DayZProtocol):
+        logging.info(f"[SEND] [RESUME   ]")
+        async with proto.wlock:
+            await proto.writeu32(PROTO_DZ_RESUME)
+            await proto.writeu32(0)
+
+
+@dzmsg
+@dataclass
 class DZExecCodeMsg(DZBaseMsg):
     tag = PROTO_DZ_EXEC
     module: str
@@ -444,7 +489,7 @@ class DZExecCodeMsg(DZBaseMsg):
             await proto.writeu32(PROTO_DZ_EXEC)
             await proto.writeu32(0)
             await proto.writecstr(self.module)
-            await proto.writeu32(0)
+            await proto.writeu32(0) # run inside the paused function
             await proto.writecstr(self.code)
 
 
@@ -460,7 +505,7 @@ class DZRecompileMsg(DZBaseMsg):
         async with proto.wlock:
             await proto.writeu32(PROTO_DZ_RECOMPILE)
             await proto.writeu32(0)
-            await proto.writeu32(1) # what is this? len?
+            await proto.writeu32(1) # number of files
             await proto.writeu64(self.block_id)
             await proto.writeu32(self.file_index)
 
@@ -540,6 +585,10 @@ class DayZDebugPort:
                 # populate msg.filenames if possible
                 if block:
                     msg.filenames = block.filenames
+            case DZBreakMsg():
+                # breakpoints aren't supported, don't leave the game hanging
+                logging.warning("game paused on a breakpoint, resuming it")
+                await self.protocol.send(DZResumeMsg())
         
         for listener in self.listeners.values():
             await listener.on_port_message(self, msg)
@@ -804,7 +853,7 @@ class DayZDebugWebSocketServer(DayZPortListener, WebSocketListener):
 
     def get_one_port(self, tcp_port: int | None) -> DayZDebugPort:
         if not self.ports or (tcp_port is not None and tcp_port not in self.ports):
-            raise ValueError("Game port not connected" + "" if tcp_port is None else f" (tcp_port {tcp_port})")
+            raise ValueError("Game port not connected" + ("" if tcp_port is None else f" (tcp_port {tcp_port})"))
         if tcp_port is None:
             return next(iter(self.ports.values()))
         return self.ports[tcp_port]
@@ -876,6 +925,15 @@ class DayZDebugWebSocketServer(DayZPortListener, WebSocketListener):
             "data": data,
         })
     
+    async def _send_ws_exec_result(self, websocket: websockets.ServerConnection | None, port: DayZDebugPort, data: str):
+        await self._send_or_broadcast(websocket, {
+            "type": "exec_result",
+            "pid": port.pid,
+            "tcp_port": port.addr[1],
+            "peer_type": port.peer_type,
+            "data": data,
+        })
+    
     async def _send_ws_output(self, websocket: websockets.ServerConnection | None, data: str):
         await self._send_or_broadcast(websocket, {
             "type": "output",
@@ -900,6 +958,7 @@ class DayZDebugWebSocketServer(DayZPortListener, WebSocketListener):
                         block, index = target_port.find_block_and_index_for_filename(filename)
                     except ValueError:
                         logging.info(f"could not find filename \"{filename}\" for tcp_port={target_port.addr[1]}")
+                        continue
                     await target_port.recompile(block.block_id, index)
             case _:
                 raise ValueError(f"unknown message type \"{type}\"")
@@ -937,6 +996,8 @@ class DayZDebugWebSocketServer(DayZPortListener, WebSocketListener):
                 await self._send_ws_block_unload(None, port, msg.block_id, msg.filenames)
             case DZLogMsg():
                 await self._send_ws_log(None, port, msg.data)
+            case DZExecResultMsg():
+                await self._send_ws_exec_result(None, port, msg.data)
 
     async def on_websocket_connected(self, websocket: websockets.ServerConnection):
         await self._send_ws_hello(websocket)
@@ -961,7 +1022,7 @@ class DayZDebugWebSocketServer(DayZPortListener, WebSocketListener):
 
 async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, listener: DayZPortListener, server_port: int, shutdown_evt: asyncio.Event, log_dir: Path | None = None):
     try:
-        peer_type = PEERTYPE_SERVER if server_port == 1001 else PEERTYPE_CLIENT  # clients 1000, servers 1001
+        peer_type = PEERTYPE_SERVER if server_port == DZDEBUGPORT_SERVER else PEERTYPE_CLIENT
         buffer = SocketBuffer(reader, writer, log_dir=log_dir)
         protocol = DayZProtocol(buffer)
         port = DayZDebugPort(addr=writer.get_extra_info('peername'), protocol=protocol, peer_type=peer_type)
@@ -1156,8 +1217,12 @@ async def main():
             shutdown_evt.set()
 
 
-if __name__ == "__main__":
+def cli():
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
         print("\n[INFO] Server stopped by user.")
+
+
+if __name__ == "__main__":
+    cli()

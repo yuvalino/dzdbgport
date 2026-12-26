@@ -425,6 +425,9 @@ function onWebSocketMessage(msg: any) {
 
         gameLogChannel.append(prefix + (text.endsWith('\n') ? text : text + '\n'));
     }
+    else if (msg.type === "exec_result") {
+        // success is reported by "block_load", errors are in the game log
+    }
     else if (msg.type === "output") {
         const text = msg.data;
         text.split(/\r?\n/).forEach((line: string) => {
