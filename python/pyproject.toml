@@ -13,10 +13,7 @@ packages = [
 python = ">=3.12,<3.14"
 prompt-toolkit = "^3.0.51"
 websockets = "^15.0.1"
-mcp = { version = "^2.4.1", optional = true }
-
-[tool.poetry.extras]
-mcp = ["mcp"]
+mcp = "^2.4.1"
 
 [tool.poetry.scripts]
 dzdbgport = "dzdbgport:cli"
@@ -24,6 +21,7 @@ dzdbgport-mcp = "dzdbgport_mcp:main"
 
 [tool.poetry.group.dev.dependencies]
 pyinstaller = "^6.13.0"
+pytest = "^8.3.0"
 
 [build-system]
 requires = ["poetry-core"]

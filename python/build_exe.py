@@ -25,8 +25,9 @@ def run(cmd, cwd=None):
 
 def main():
     current_hash = hash_source_files()
+    binary_path = DIST_DIR / "dzdbgport.exe"
 
-    if CACHE_FILE.exists():
+    if CACHE_FILE.exists() and binary_path.exists():
         previous_hash = CACHE_FILE.read_text()
         if current_hash == previous_hash:
             print("✅ No changes detected, skipping build.")
@@ -51,12 +52,12 @@ def main():
         str(MAIN_SCRIPT)
     ])
 
-    binary_path = DIST_DIR / "dzdbgport.exe"
     if binary_path.exists():
         print(f"\n🎉 Build complete! Binary located at:\n  {binary_path}")
         CACHE_FILE.write_text(current_hash)
     else:
         print("❌ Build failed: no binary found.")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

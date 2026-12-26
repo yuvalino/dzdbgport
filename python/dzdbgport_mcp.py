@@ -1,10 +1,11 @@
 """MCP server for the DayZ Debug Port.
 
 Talks to the same websocket server as the VSCode extension, so both can be used
-at once. If the server isn't running, it is started, and stopped again on exit.
+at once. If the server isn't running, it is started. It stops when nobody uses it.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import subprocess
@@ -28,8 +29,8 @@ import dzdbgport
 MIN_SERVER_VERSION = [0, 4, 0]
 MAX_LOGS = 10000
 
-EXEC_OK = "ScriptDebugger: remote script executed successfully."
-RECOMPILE_OK = "ScriptDebugger: remote re-compilation was successful."
+EXEC_OK = dzdbgport.EXEC_OK_LOG
+RECOMPILE_OK = dzdbgport.RECOMPILE_OK_LOG
 
 Module = Literal["Core", "GameLib", "Game", "World", "Mission"]
 
@@ -41,6 +42,9 @@ class Game:
     peer_type: str
     blocks: dict[int, list[str]] = field(default_factory=dict)
     execs_done: int = 0
+    last_exec_ok: bool = False
+    recompiles_done: int = 0
+    last_recompile: str = ""
 
     @property
     def files(self) -> list[str]:
@@ -80,8 +84,11 @@ def match_files(query: str, files: list[str]) -> list[str]:
 class Hub:
     """Connection to the websocket server, and what it told us so far."""
 
-    def __init__(self, url: str = f"ws://127.0.0.1:{dzdbgport.WSPORT}"):
+    def __init__(self, url: str = f"ws://127.0.0.1:{dzdbgport.WSPORT}", game_wait: float = 5):
         self.url = url
+        self.game_wait = game_wait  # a running game retries every few seconds
+        self.errors = 0
+        self.last_error = ""
         self.websocket: websockets.ClientConnection | None = None
         self.server_version: list[int] | None = None
         self.games: dict[int, Game] = {}
@@ -99,8 +106,6 @@ class Hub:
             self.reader.cancel()
         if self.websocket:
             await self.websocket.close()
-        if self.process:
-            self.process.terminate()
 
     async def wait_for(self, predicate: Callable[[], bool], timeout: float) -> bool:
         async with self.changed:
@@ -117,7 +122,7 @@ class Hub:
         if sys.platform == "win32":
             flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         self.process = subprocess.Popen(
-            [sys.executable, str(Path(dzdbgport.__file__).resolve()), "--ws"],
+            [sys.executable, str(Path(dzdbgport.__file__).resolve()), "--ws", "--exit-when-unused"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=flags, start_new_session=True,
         )
@@ -160,8 +165,7 @@ class Hub:
                     f"{'.'.join(map(str, MIN_SERVER_VERSION))}). Update the VSCode extension, "
                     "or close dzdbgport.exe and try again.")
 
-            # a running game retries every few seconds
-            await self.wait_for(lambda: bool(self.games), 5)
+            await self.wait_for(lambda: bool(self.games), self.game_wait)
 
     async def _read(self, websocket: websockets.ClientConnection):
         try:
@@ -182,6 +186,10 @@ class Hub:
         if msg["type"] == "hello":
             self.server_version = msg["version"]
             return
+        if msg["type"] == "error":
+            self.errors += 1
+            self.last_error = msg["message"]
+            return
         if msg["type"] == "connect":
             self.games[msg["tcp_port"]] = Game(msg["tcp_port"], msg["pid"], msg["peer_type"])
             return
@@ -201,7 +209,11 @@ class Hub:
                 self.last_block_time = time.monotonic()
                 game.blocks.pop(msg["block_id"], None)
             case "exec_result":
+                game.last_exec_ok = msg["ok"]
                 game.execs_done += 1
+            case "recompile_result":
+                game.last_recompile = msg["status"]
+                game.recompiles_done += 1
             case "log":
                 self.logs.append(Log(self.next_seq, game.pid, msg["data"].rstrip()))
                 self.next_seq += 1
@@ -302,13 +314,15 @@ async def exec_code(code: str, module: Module = "World", pid: int | None = None,
     """
     async with hub.command_lock:
         game = await hub.get_one_game(pid)
-        start, execs = hub.next_seq - 1, game.execs_done
+        start, execs, errors = hub.next_seq - 1, game.execs_done, hub.errors
         await hub.send({"type": "execCode", "tcp_port": game.tcp_port, "module": module, "code": code})
-        await hub.wait_for(lambda: game.execs_done > execs or game.tcp_port not in hub.games, timeout)
+        await hub.wait_for(lambda: game.execs_done > execs or hub.errors > errors or game.tcp_port not in hub.games, timeout)
 
         logs = [l.text for l in hub.logs_after(start, game.pid)]
+        if hub.errors > errors:
+            raise ToolError(hub.last_error)
         if game.execs_done > execs:
-            status = "ok" if any(EXEC_OK in l for l in logs) else "compile_error"
+            status = "ok" if game.last_exec_ok else "compile_error"
         elif game.tcp_port not in hub.games:
             raise ToolError("The game disconnected while running the code. Log:\n" + "\n".join(logs))
         else:
@@ -317,7 +331,7 @@ async def exec_code(code: str, module: Module = "World", pid: int | None = None,
 
 
 @mcp.tool(annotations=CHANGES_GAME)
-async def recompile(file: str, pid: int | None = None, timeout: float = 15) -> list[dict[str, Any]]:
+async def recompile(file: str, pid: int | None = None, timeout: float = 20) -> list[dict[str, Any]]:
     """Reload a script file in the running game after editing it.
 
     `file` is a path on disk, or the end of a loaded path such as "playerbase.c".
@@ -326,7 +340,9 @@ async def recompile(file: str, pid: int | None = None, timeout: float = 15) -> l
     The game must run with -filePatching to see changes on disk. Only the code is
     replaced: anything that already ran, such as mission start, doesn't run again.
 
-    status is "ok", "compile_error" (see the log), or "timeout".
+    status is "ok", "compile_error" (see the log), or "timeout". The game doesn't
+    report a failure, so an error that another script logs at that moment can
+    be taken for a compile error.
     """
     async with hub.command_lock:
         targets = []
@@ -346,34 +362,24 @@ async def recompile(file: str, pid: int | None = None, timeout: float = 15) -> l
 
 
 async def _recompile_one(game: Game, filename: str, timeout: float) -> dict[str, Any]:
-    start = hub.next_seq - 1
-    deadline = time.monotonic() + timeout
-
-    def logs() -> list[str]:
-        return [l.text for l in hub.logs_after(start, game.pid)]
-
-    def succeeded() -> bool:
-        return any(RECOMPILE_OK in l for l in logs())
-
-    def failed() -> bool:
-        return any("(E)" in l for l in logs())
+    start, errors, done = hub.next_seq - 1, hub.errors, game.recompiles_done
 
     def gone() -> bool:
         return game.tcp_port not in hub.games
 
     await hub.send({"type": "recompile", "tcp_port": game.tcp_port, "filename": filename})
-    await hub.wait_for(lambda: succeeded() or failed() or gone(), timeout)
-    if failed():
-        # the game doesn't report a failure, but unrelated errors can come before a success
-        await hub.wait_for(lambda: succeeded() or gone(), max(0, min(2, deadline - time.monotonic())))
+    await hub.wait_for(lambda: game.recompiles_done > done or hub.errors > errors or gone(), timeout)
 
-    if succeeded():
-        status = "ok"
+    logs = [l.text for l in hub.logs_after(start, game.pid)]
+    if hub.errors > errors:
+        raise ToolError(hub.last_error)
+    if game.recompiles_done > done:
+        status = game.last_recompile
     elif gone():
-        raise ToolError("The game disconnected while recompiling. Log:\n" + "\n".join(logs()))
+        raise ToolError("The game disconnected while recompiling. Log:\n" + "\n".join(logs))
     else:
-        status = "compile_error" if failed() else "timeout"
-    return {"status": status, "pid": game.pid, "file": filename, "log": [l for l in logs() if RECOMPILE_OK not in l]}
+        status = "timeout"
+    return {"status": status, "pid": game.pid, "file": filename, "log": [l for l in logs if RECOMPILE_OK not in l]}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -406,6 +412,12 @@ async def get_logs(contains: str = "", after: int = 0, limit: int = 100, pid: in
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        prog="dzdbgport-mcp",
+        description="MCP server for the DayZ debug port. An AI agent starts it and talks to it over stdio.",
+    )
+    parser.add_argument("--version", action="version", version=".".join(map(str, dzdbgport.VERSION)))
+    parser.parse_args()
     mcp.run()
 
 

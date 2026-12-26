@@ -3,8 +3,10 @@ from __future__ import annotations
 import os
 import asyncio
 import logging
+import logging.handlers
 import struct
 import sys
+import time
 import json
 import datetime
 import argparse
@@ -37,6 +39,18 @@ LOGFILE = Path(".") / "dayzdebug.log"
 
 PEERTYPE_CLIENT = "C"
 PEERTYPE_SERVER = "S"
+
+
+# The game reads at most this much of a string, and takes the rest as the next message
+MAX_STRING_SIZE = 0xFFFF
+
+# Logged by the game after an exec that compiled and ran
+EXEC_OK_LOG = "ScriptDebugger: remote script executed successfully."
+
+# Logged by the game after a recompile that worked. It doesn't say when one failed, it only logs the errors
+RECOMPILE_OK_LOG = "ScriptDebugger: remote re-compilation was successful."
+RECOMPILE_ERROR_WAIT = 2  # seconds to wait for a success after an error, as other scripts log errors too
+RECOMPILE_TIMEOUT = 15
 
 
 # major/minor/hotfix
@@ -117,6 +131,7 @@ class SocketBuffer:
         self.write_lock = asyncio.Lock()
 
         if log_dir:
+            log_dir = Path(log_dir)
             self.raw_log = (log_dir / "data.bin.txt").open("wb")
             self.format_log = (log_dir / "data.format.txt").open("w", encoding="utf-8")
         else:
@@ -134,7 +149,7 @@ class SocketBuffer:
         except (asyncio.IncompleteReadError, ConnectionResetError):
             logging.info("Connection closed by peer.")
         except OSError as e:
-            if e.winerror == 64:
+            if getattr(e, "winerror", None) == 64:
                 logging.info("Connection closed by peer.")
             else:
                 logging.error(f"Socket read error: {e}")
@@ -452,6 +467,7 @@ class DZExecResultMsg(DZBaseMsg):
     """Sent when the game is done with an exec, whether or not it compiled."""
     tag = PROTO_DZ_EXECDONE
     data: str
+    ok: bool = False  # populated afterwards by DayZDebugPort before on_port_message()
 
     @classmethod
     async def decode(cls, proto: DayZProtocol) -> DZExecResultMsg:
@@ -484,6 +500,10 @@ class DZExecCodeMsg(DZBaseMsg):
     code: str
 
     async def encode(self, proto: DayZProtocol):
+        for name, text in (("module", self.module), ("code", self.code)):
+            if len(text.encode("utf-8")) > MAX_STRING_SIZE:
+                raise ValueError(f"{name} is too long, the game accepts up to {MAX_STRING_SIZE} bytes")
+
         logging.info(f"[SEND] [EXEC CODE] module=\"{self.module}\" code=\"{self.code}\"")
         async with proto.wlock:
             await proto.writeu32(PROTO_DZ_EXEC)
@@ -545,6 +565,13 @@ class DayZDebugPort:
         self.blocks: dict[int, DZBlockLoadMsg] = dict()
         self.pid = -1
         self.peer_type = peer_type
+        self.exec_ok = False
+
+        self.recompile_lock = asyncio.Lock()
+        self.recompiling = False
+        self.recompile_ok = asyncio.Event()
+        self.recompile_progress = asyncio.Event()  # set by anything that can end a recompile
+        self.recompile_errors: list[str] = []
         
         self.listeners: dict[int, DayZPortListener] = dict()
         self.next_idx = 0
@@ -585,6 +612,18 @@ class DayZDebugPort:
                 # populate msg.filenames if possible
                 if block:
                     msg.filenames = block.filenames
+            case DZLogMsg():
+                if EXEC_OK_LOG in msg.data:
+                    self.exec_ok = True
+                if self.recompiling and RECOMPILE_OK_LOG in msg.data:
+                    self.recompile_ok.set()
+                    self.recompile_progress.set()
+                elif self.recompiling and "(E)" in msg.data:
+                    self.recompile_errors.append(msg.data.rstrip())
+                    self.recompile_progress.set()
+            case DZExecResultMsg():
+                msg.ok = self.exec_ok
+                self.exec_ok = False
             case DZBreakMsg():
                 # breakpoints aren't supported, don't leave the game hanging
                 logging.warning("game paused on a breakpoint, resuming it")
@@ -593,6 +632,14 @@ class DayZDebugPort:
         for listener in self.listeners.values():
             await listener.on_port_message(self, msg)
     
+    def close(self):
+        self.disconnected()
+        self.protocol.buffer.writer.close()
+
+    def disconnected(self):
+        self.running = False
+        self.recompile_progress.set()
+
     async def load_block(self, msg: DZBlockLoadMsg):
         if msg.block_id in self.blocks:
             logging.warning(f"duplicate block_id {hex(msg.block_id)}")
@@ -624,8 +671,38 @@ class DayZDebugPort:
     async def exec_code(self, module: str, code: str):
         return await self.protocol.send(DZExecCodeMsg(module=module, code=code))
 
-    async def recompile(self, block_id: int, file_index: int):
-        return await self.protocol.send(DZRecompileMsg(block_id=block_id, file_index=file_index))
+    async def recompile(self, block_id: int, file_index: int) -> tuple[str, list[str]]:
+        """Returns "ok", "compile_error", "timeout" or "disconnected", and the errors that the game logged."""
+        async with self.recompile_lock:
+            self.recompile_ok.clear()
+            self.recompile_progress.clear()
+            self.recompile_errors = []
+            self.recompiling = True
+            try:
+                await self.protocol.send(DZRecompileMsg(block_id=block_id, file_index=file_index))
+                try:
+                    async with asyncio.timeout(RECOMPILE_TIMEOUT):
+                        await self.recompile_progress.wait()
+                        if self.running and not self.recompile_ok.is_set():
+                            try:
+                                async with asyncio.timeout(RECOMPILE_ERROR_WAIT):
+                                    await self.recompile_ok.wait()
+                            except TimeoutError:
+                                pass
+                except TimeoutError:
+                    pass
+            finally:
+                self.recompiling = False
+
+            if self.recompile_ok.is_set():
+                status = "ok"
+            elif not self.running:
+                status = "disconnected"
+            elif self.recompile_errors:
+                status = "compile_error"
+            else:
+                status = "timeout"
+            return status, self.recompile_errors
 
 
 def dzcli(name=None, **kwargs):
@@ -660,8 +737,8 @@ class DayZDebugConsole(DayZPortListener):
             self._selected_port = port
     
     async def on_port_disconnected(self, port: DayZDebugPort):
-        if port.pid not in self._ports:
-            logging.warning(f"port pid:{port.pid} disconnected but is not registered")
+        if self._ports.get(port.pid) is not port:
+            # never registered, or replaced by a newer connection of the same game
             return
 
         self._ports.pop(port.pid)
@@ -711,7 +788,7 @@ class DayZDebugConsole(DayZPortListener):
             else:
                 print(f" {idx+1}. [{_peer_type_log(port)}] pid={port.pid}")
         if not found_selected and self._selected_port:
-            print(f">?. [{_peer_type_log(port)}] pid={port.pid}")
+            print(f">?. [{_peer_type_log(self._selected_port)}] pid={self._selected_port.pid}")
     
     @dzcli()
     async def cmd_select(self, args):
@@ -781,7 +858,8 @@ class DayZDebugConsole(DayZPortListener):
         if not results:
             raise ValueError(f"no filenames matching \"{name}\"")
         for block, file_index in results:
-            await port.recompile(block_id=block.block_id, file_index=file_index)
+            status, errors = await port.recompile(block_id=block.block_id, file_index=file_index)
+            print(f"{block.filenames[file_index]}: {status}")
 
 
 class WebSocketListener:
@@ -812,10 +890,11 @@ class WebSocketServer:
     async def _handler(self, websocket: websockets.ServerConnection):
         logging.info(f"Client connected: {websocket.remote_address}")
         self.clients.add(websocket)
-        for listener in self.listeners.values():
-            await listener.on_websocket_connected(websocket)
 
         try:
+            for listener in self.listeners.values():
+                await listener.on_websocket_connected(websocket)
+
             async for message in websocket:
                 for listener in self.listeners.values():
                     if await listener.on_websocket_message(websocket, message):
@@ -830,19 +909,16 @@ class WebSocketServer:
 
             await websocket.close()
 
-    async def _on_message(self, websocket, message):
-        # send to all handlers until someone returns True
-        for handler in self.handlers.values():
-            if handler(websocket, message):
-                break
-
     async def broadcast(self, message: str):
-        if self.clients:
-            await asyncio.gather(*(client.send(message) for client in self.clients))
+        # a client that is going away must not fail the others, or the caller
+        await asyncio.gather(*(client.send(message) for client in list(self.clients)), return_exceptions=True)
+
+    def serve(self):
+        return websockets.serve(self._handler, self.host, self.port)
 
     async def run(self):
         logging.info(f"Running WebSocket server on ws://{self.host}:{self.port}")
-        async with websockets.serve(self._handler, self.host, self.port):
+        async with self.serve():
             await asyncio.Future()  # run forever
 
 
@@ -850,6 +926,7 @@ class DayZDebugWebSocketServer(DayZPortListener, WebSocketListener):
     def __init__(self, server: WebSocketServer):
         self.server = server
         self.ports: dict[int, DayZDebugPort] = dict()
+        self.tasks: set[asyncio.Task] = set()
 
     def get_one_port(self, tcp_port: int | None) -> DayZDebugPort:
         if not self.ports or (tcp_port is not None and tcp_port not in self.ports):
@@ -925,13 +1002,37 @@ class DayZDebugWebSocketServer(DayZPortListener, WebSocketListener):
             "data": data,
         })
     
-    async def _send_ws_exec_result(self, websocket: websockets.ServerConnection | None, port: DayZDebugPort, data: str):
+    async def _send_ws_exec_result(self, websocket: websockets.ServerConnection | None, port: DayZDebugPort, ok: bool):
         await self._send_or_broadcast(websocket, {
             "type": "exec_result",
             "pid": port.pid,
             "tcp_port": port.addr[1],
             "peer_type": port.peer_type,
-            "data": data,
+            "ok": ok,
+        })
+
+    async def _send_ws_recompile_result(self, websocket: websockets.ServerConnection | None, port: DayZDebugPort, filename: str, status: str, errors: list[str]):
+        await self._send_or_broadcast(websocket, {
+            "type": "recompile_result",
+            "pid": port.pid,
+            "tcp_port": port.addr[1],
+            "peer_type": port.peer_type,
+            "filename": filename,
+            "status": status,
+            "errors": errors,
+        })
+
+    async def _recompile(self, port: DayZDebugPort, block: DZBlockLoadMsg, index: int):
+        filename = block.filenames[index]
+        status, errors = await port.recompile(block.block_id, index)
+        logging.info(f"recompile of \"{filename}\" for tcp_port={port.addr[1]}: {status}")
+        await self._send_ws_recompile_result(None, port, filename, status, errors)
+
+    async def _send_ws_error(self, websocket: websockets.ServerConnection, request: str | None, message: str):
+        await self._send_or_broadcast(websocket, {
+            "type": "error",
+            "request": request,
+            "message": message,
         })
     
     async def _send_ws_output(self, websocket: websockets.ServerConnection | None, data: str):
@@ -953,13 +1054,22 @@ class DayZDebugWebSocketServer(DayZPortListener, WebSocketListener):
                 filename = message_json["filename"]
                 logging.info(f"got recompile from websocket (filename=\"{filename}\", tcp_port={message_json.get("tcp_port")})")
                 target_ports = self.get_ports(message_json.get("tcp_port"))
+                if not target_ports:
+                    raise ValueError("Game port not connected")
+                recompiled = False
                 for target_port in target_ports:
                     try:
                         block, index = target_port.find_block_and_index_for_filename(filename)
                     except ValueError:
                         logging.info(f"could not find filename \"{filename}\" for tcp_port={target_port.addr[1]}")
                         continue
-                    await target_port.recompile(block.block_id, index)
+                    # the result is sent when the game is done, don't hold up other requests
+                    task = asyncio.create_task(self._recompile(target_port, block, index))
+                    self.tasks.add(task)
+                    task.add_done_callback(self.tasks.discard)
+                    recompiled = True
+                if not recompiled:
+                    raise ValueError(f"\"{filename}\" is not loaded by any connected game")
             case _:
                 raise ValueError(f"unknown message type \"{type}\"")
 
@@ -997,27 +1107,30 @@ class DayZDebugWebSocketServer(DayZPortListener, WebSocketListener):
             case DZLogMsg():
                 await self._send_ws_log(None, port, msg.data)
             case DZExecResultMsg():
-                await self._send_ws_exec_result(None, port, msg.data)
+                await self._send_ws_exec_result(None, port, msg.ok)
 
     async def on_websocket_connected(self, websocket: websockets.ServerConnection):
         await self._send_ws_hello(websocket)
-        for port in self.ports.values():
+        # copies, as games and blocks can come and go while we send
+        for port in list(self.ports.values()):
             if port.pid != -1:
-                # TODO: maybe port needs to be locked to avoid races with game disconnect / code load / code unload notifications from the port
                 await self._send_ws_connect(websocket, port)
-                for block in port.blocks.values():
+                for block in list(port.blocks.values()):
                     await self._send_ws_block_load(websocket, port, block.block_id, block.filenames)
 
-    async def on_websocket_disconnected(self, websocket: websockets.ServerConnection):
-        print("wsdc")
-
     async def on_websocket_message(self, websocket: websockets.ServerConnection, message: str):
+        request = None
         try:
             message_json = json.loads(message)
             assert isinstance(message_json["type"], str)
-            await self._receive_ws(websocket, message_json["type"], message_json)
-        except Exception:
+            request = message_json["type"]
+            await self._receive_ws(websocket, request, message_json)
+        except Exception as e:
             logging.exception(f"failed to receive websocket message: {message}")
+            try:
+                await self._send_ws_error(websocket, request, str(e))
+            except websockets.WebSocketException:
+                pass
 
 
 async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, listener: DayZPortListener, server_port: int, shutdown_evt: asyncio.Event, log_dir: Path | None = None):
@@ -1064,6 +1177,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             logging.error(f"dayz port exception: ({port.addr=}, {port.pid=})")
         finally:
             logging.info(f"dayz port disconnect {port.addr}")
+            port.disconnected()
             await listener.on_port_disconnected(port)
     finally:
         writer.close()
@@ -1141,7 +1255,8 @@ def setup_logging(log_prompt: bool, log_file: Path | None, dzws: DayZDebugWebSoc
 
     # File logging
     if log_file:
-        file_handler = logging.FileHandler(log_file, mode='w', encoding='utf-8')
+        # the server can run for days, and logs every line the game does
+        file_handler = logging.handlers.RotatingFileHandler(log_file, maxBytes=10 * 1024 * 1024, backupCount=1, encoding='utf-8')
         file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
         file_handler.setLevel(level)
         logging.root.addHandler(file_handler)
@@ -1158,13 +1273,24 @@ def setup_logging(log_prompt: bool, log_file: Path | None, dzws: DayZDebugWebSoc
     logging.root.addFilter(PrefixFilter())
 
 
+async def wait_until_unused(server: WebSocketServer, seconds: float):
+    """Returns when no websocket client was connected for this long."""
+    unused_since = time.monotonic()
+    while time.monotonic() - unused_since < seconds:
+        await asyncio.sleep(min(0.5, seconds))
+        if server.clients:
+            unused_since = time.monotonic()
+    logging.info(f"No websocket client for {seconds:g} seconds, stopping")
+
+
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mock", action="store_true", help="Run mock client using data.bin.txt")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose output")
     parser.add_argument("--ws", nargs="?", const=WSPORT, type=int, default=None, help=f"Enable WebSocket server. Optional port (default: {WSPORT})")
     parser.add_argument("--log-file", nargs="?", const=LOGFILE, default=None, help=f"Enable log to file. Optional filename (default: {LOGFILE})")
-    parser.add_argument("--sniff-dir", nargs="?", const=".", default=None, help=f"Directory to output sniff file. Optional.")
+    parser.add_argument("--sniff-dir", nargs="?", const=Path("."), type=Path, default=None, help=f"Directory to output sniff file. Optional.")
+    parser.add_argument("--exit-when-unused", nargs="?", const=10, type=float, default=None, metavar="SECONDS", help="With --ws, stop when no websocket client was connected for this long (default: 10)")
     args = parser.parse_args()
 
     tasks = []
@@ -1175,6 +1301,8 @@ async def main():
         setup_logging(False, log_file=args.log_file, dzws=listener)
         server.add_listener(listener)
         tasks.append(asyncio.create_task(server.run()))
+        if args.exit_when_unused is not None:
+            tasks.append(asyncio.create_task(wait_until_unused(server, args.exit_when_unused)))
     else:
         setup_logging(True, log_file=args.log_file, dzws=None)
         console = ConsoleInterface()
@@ -1185,7 +1313,11 @@ async def main():
 
     servers = []
     for port in DZDEBUGPORTS:
-        server = await asyncio.start_server(lambda r, w, _port=port: handle_client(r, w, listener=listener, server_port=_port, shutdown_evt=shutdown_evt, log_dir=args.sniff_dir), "0.0.0.0", port)
+        try:
+            server = await asyncio.start_server(lambda r, w, _port=port: handle_client(r, w, listener=listener, server_port=_port, shutdown_evt=shutdown_evt, log_dir=args.sniff_dir), "0.0.0.0", port)
+        except OSError as e:
+            logging.error(f"Cannot listen on port {port}, is another debug port server or Workbench running? ({e})")
+            return 1
         tasks.append(asyncio.create_task(server.serve_forever()))
         servers.append(server)
 
@@ -1210,6 +1342,9 @@ async def main():
 
         except asyncio.CancelledError:
             logging.info("Server shutdown requested via Ctrl+C")
+        except OSError as e:
+            logging.error(f"Server stopped: {e}")
+            return 1
         finally:
             # grace exit
             for task in tasks:
@@ -1219,7 +1354,7 @@ async def main():
 
 def cli():
     try:
-        asyncio.run(main())
+        sys.exit(asyncio.run(main()))
     except KeyboardInterrupt:
         print("\n[INFO] Server stopped by user.")
 
