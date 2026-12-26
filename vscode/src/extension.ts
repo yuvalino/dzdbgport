@@ -67,6 +67,21 @@ const ports = new Map<number, DayZDebugPort>();
 let selectedPort = -1;
 let activeConnectPromise: Promise<boolean> | null = null;
 
+let extensionContext: vscode.ExtensionContext;
+let restartedOldServer = false;
+let pendingExecs = 0;
+const pendingRecompiles = new Map<string, number>();
+let loadedFilesByPath: Map<string, string> | null = null;
+let reconnectTimer: NodeJS.Timeout | null = null;
+
+const EXEC_MODULES = [
+    { value: "Core",    label: "1_Core" },
+    { value: "GameLib", label: "2_GameLib" },
+    { value: "Game",    label: "3_Game" },
+    { value: "World",   label: "4_World" },
+    { value: "Mission", label: "5_Mission" },
+];
+
 let isDisconnecting = false;
 let disconnectTimeout: NodeJS.Timeout | null = null;
 
@@ -244,7 +259,7 @@ function sha1File(p: string): string {
     return h.digest("hex");
 }
 
-function ensureLocalBinary(context: vscode.ExtensionContext): string {
+async function ensureLocalBinary(context: vscode.ExtensionContext): Promise<string> {
     const srcExe = path.join(context.extensionPath, "bin", "dzdbgport.exe");
     const dstDir = path.join(context.globalStorageUri.fsPath, "bin");
     const dstExe = path.join(dstDir, "dzdbgport.exe");
@@ -261,11 +276,17 @@ function ensureLocalBinary(context: vscode.ExtensionContext): string {
     }
 
     if (needCopy) {
-        try {
-            (async () => { await cleanupOrphanProcesses(); })();
-        } catch {}
-
-        fs.copyFileSync(srcExe, dstExe);
+        // a running server keeps its exe locked, also for a moment after it is killed
+        await cleanupOrphanProcesses();
+        for (let attempt = 0; ; attempt++) {
+            try {
+                fs.copyFileSync(srcExe, dstExe);
+                break;
+            } catch (err) {
+                if (attempt >= 10) throw err;
+                await new Promise((res) => setTimeout(res, 200));
+            }
+        }
         try { fs.chmodSync(dstExe, 0o755); } catch {}
     }
 
@@ -286,6 +307,7 @@ function selectNextPort() {
 }
 
 function addLoadedFile(file: string) {
+    loadedFilesByPath = null;
     const current = loadedFiles.get(file);
     if (!current)
         loadedFiles.set(file, 1)
@@ -294,6 +316,7 @@ function addLoadedFile(file: string) {
 }
 
 function removeLoadedFile(file: string) {
+    loadedFilesByPath = null;
     const current = loadedFiles.get(file);
     if (!current || current < 2)
         loadedFiles.delete(file)
@@ -330,8 +353,26 @@ function addPort(port: DayZDebugPort) {
         selectNextPort();
 }
 
+function isOlderVersion(version: number[], than: number[]): boolean {
+    for (let i = 0; i < than.length; i++) {
+        const part = version[i] ?? 0;
+        if (part !== than[i])
+            return part < than[i];
+    }
+    return false;
+}
+
 function onWebSocketMessage(msg: any) {
-    if (msg.type === "connect") {
+    if (msg.type === "hello") {
+        // a server from an older version of the extension can still be running, it outlives VSCode
+        const ownVersion = String(extensionContext.extension.packageJSON.version).split(".").map(Number);
+        if (isOlderVersion(msg.version ?? [], ownVersion) && !restartedOldServer) {
+            restartedOldServer = true;
+            logPlugin(`[WS] Server is outdated (${(msg.version ?? []).join(".")}), restarting it`);
+            restartServer(extensionContext);
+        }
+    }
+    else if (msg.type === "connect") {
         let port = new DayZDebugPort(
             msg.tcp_port ?? msg.pid,
             msg.pid,
@@ -355,6 +396,7 @@ function onWebSocketMessage(msg: any) {
         if (port)
         {
             removePort(port)
+            decorationProvider.notifyChange();
         }
         updateExecButtonState();
         updateStatusBarItem();
@@ -420,13 +462,44 @@ function onWebSocketMessage(msg: any) {
 
         let port = ports.get(msg.tcp_port);
         if (port) {
-            prefix = `[${String(port.pid).padEnd(5, "")} ${port.logPeerType()}] `
+            prefix = `[${String(port.pid).padEnd(5, " ")} ${port.logPeerType()}] `
         }
 
         gameLogChannel.append(prefix + (text.endsWith('\n') ? text : text + '\n'));
     }
     else if (msg.type === "exec_result") {
-        // success is reported by "block_load", errors are in the game log
+        // sent to every window, and also for code that others executed
+        if (pendingExecs > 0) {
+            pendingExecs--;
+            if (msg.ok)
+                showNotification("✅ Code executed.", 3000);
+            else
+                showNotification("❌ Code failed to compile, see the DayZ Log output.", 5000);
+        }
+    }
+    else if (msg.type === "recompile_result") {
+        // sent to every window, one for each game that loaded the file
+        const requested = pendingRecompiles.get(msg.filename);
+        if (requested && Date.now() - requested < 30000) {
+            const name = path.basename(msg.filename);
+            if (msg.status === "ok") {
+                showNotification(`✅ Recompiled "${name}" (PID ${msg.pid}).`, 3000);
+            }
+            else if (msg.status === "compile_error") {
+                for (const error of msg.errors)
+                    logPlugin(`[WS] Recompile error (PID ${msg.pid}): ${error}`);
+                showNotification(`❌ "${name}" failed to compile (PID ${msg.pid}): ${msg.errors[0]}`, 8000);
+            }
+            else {
+                showNotification(`❌ No answer to the recompile of "${name}" (PID ${msg.pid}).`, 5000);
+            }
+        }
+    }
+    else if (msg.type === "error") {
+        if (msg.request === "execCode" && pendingExecs > 0)
+            pendingExecs--;
+        logPlugin(`[WS] Request failed (${msg.request}): ${msg.message}`);
+        vscode.window.showErrorMessage(`❌ DayZ Debug Port: ${msg.message}`);
     }
     else if (msg.type === "output") {
         const text = msg.data;
@@ -491,10 +564,8 @@ function tryConnectWebSocket(maxWaitMs: number): Promise<boolean> {
                         activeConnectPromise = null;
                     }
                     else {
-                        startTime = Date.now();
-                        maxWaitMs = 5000;
-                        setTimeout(tryConnect, 300);
-                        logPlugin("[WS] WebSocket disconnected, retrying...");
+                        logPlugin("[WS] WebSocket disconnected, reconnecting...");
+                        scheduleReconnect(300);
                     }
                 };
 
@@ -516,6 +587,22 @@ function tryConnectWebSocket(maxWaitMs: number): Promise<boolean> {
     return activeConnectPromise;
 }
 
+
+function scheduleReconnect(delayMs: number) {
+    if (reconnectTimer) {
+        return;
+    }
+
+    reconnectTimer = setTimeout(async () => {
+        reconnectTimer = null;
+        if (!pluginConfig().enableDebugPort || socket) {
+            return;
+        }
+
+        // another window may be restarting the server, give it time before starting one
+        await connectOrStartServer(extensionContext, 8000);
+    }, delayMs);
+}
 
 function disconnectWebSocket() {
     if (!socket) {
@@ -542,12 +629,12 @@ function disconnectWebSocket() {
     }, 3000);
 }
 
-function startServer(context: vscode.ExtensionContext) {
-    const exePath = ensureLocalBinary(context);
+async function startServer(context: vscode.ExtensionContext) {
+    const exePath = await ensureLocalBinary(context);
     logPlugin(`[INFO] Starting server from: ${exePath} logfile at ${logFilePath}`);
 
     let serverProcess = spawn(
-        exePath, ["--ws", "--log-file", logFilePath], {
+        exePath, ["--ws", "--exit-when-unused", "--log-file", logFilePath], {
             detached: true,
             stdio: "ignore",
             cwd: path.dirname(exePath),
@@ -562,14 +649,15 @@ function startServer(context: vscode.ExtensionContext) {
     serverProcess.unref()
 }
 
-async function connectOrStartServer(context: vscode.ExtensionContext) {
-    let didConnect = await tryConnectWebSocket(2000);
+async function connectOrStartServer(context: vscode.ExtensionContext, waitMs: number = 2000) {
+    let didConnect = await tryConnectWebSocket(waitMs);
     if (!didConnect) {
         logPlugin("[WS] No server found, starting local server...");
         await stopServer();
-        startServer(context);
+        await startServer(context);
         if (!(await tryConnectWebSocket(5000))) {
-            logPlugin("[WS] ERROR: Could not connect to started local server!")
+            logPlugin("[WS] ERROR: Could not connect to started local server! Trying again in 30 seconds.")
+            scheduleReconnect(30000);
         }
     }
 }
@@ -618,6 +706,7 @@ export class ExecCodeViewProvider implements vscode.WebviewViewProvider {
                     showNotification("❌ Cannot execute code: Game is not connected.", 5000);
                 }
                 else if (sendWebSocketMessage({ tcp_port: port.tcpPort, type: "execCode", module: module, code: code })) {
+                    pendingExecs++;
                     showNotification(`🚀 Executing code (${module})...`, 5000);
                 }
                 else {
@@ -633,16 +722,6 @@ export class ExecCodeViewProvider implements vscode.WebviewViewProvider {
         });
 
         updateExecButtonState();
-        webviewPostMessage({
-            type: "setModules",
-            modules: [
-                { value: "Core",    label: "1_Core" },
-                { value: "GameLib", label: "2_GameLib" },
-                { value: "Game",    label: "3_Game" },
-                { value: "World",   label: "4_World" },
-                { value: "Mission", label: "5_Mission" },
-            ]
-        });
     }
   
     private getHtml(): string {
@@ -729,7 +808,9 @@ export class ExecCodeViewProvider implements vscode.WebviewViewProvider {
             <body>
                 <textarea id="code" placeholder="Enter EnScript here..."></textarea><br/>
                 <span id="execBtnWrapper">
-                    <select id="modulesDropdown"></select>
+                    <select id="modulesDropdown">
+                        ${EXEC_MODULES.map((m) => `<option value="${m.value}">${m.label}</option>`).join("")}
+                    </select>
                     <button id="execBtn" disabled>Execute</button>
                 </span>
                 <script>
@@ -788,19 +869,6 @@ export class ExecCodeViewProvider implements vscode.WebviewViewProvider {
                         else if (msg.type === "focusExecInput") {
                             codeBox.focus();
                         }
-                        else if (msg.type === "setModules") {
-                            modulesDropdown.innerHTML = "";
-                            msg.modules.forEach(module => {
-                                const option = document.createElement("option");
-                                option.value = module.value;
-                                option.textContent = module.label;
-                                modulesDropdown.appendChild(option);
-                            });
-                            const prevState = vscode.getState();
-                            if (prevState && prevState.module) {
-                                modulesDropdown.value = prevState.module;
-                            }
-                        }
                     });
                 </script>
             </body>
@@ -814,23 +882,7 @@ class LoadedFileDecorationProvider implements vscode.FileDecorationProvider {
     readonly onDidChangeFileDecorations = this._onDidChangeFileDecorations.event;
 
     provideFileDecoration(uri: vscode.Uri): vscode.ProviderResult<vscode.FileDecoration> {
-        const fsPath = uri.fsPath.toLowerCase();
-
-        // Dynamically resolve expected fsPaths from current dataPath
-        const dataPath = pluginConfig().dataPath;
-        const possibleMatches = new Set<string>();
-
-        for (const rawPath of loadedFiles.keys()) {
-            const resolved = path.isAbsolute(rawPath)
-                ? path.normalize(rawPath).toLowerCase()
-                : path.resolve(dataPath, rawPath).toLowerCase();
-
-            possibleMatches.add(resolved);
-        }
-
-        if (possibleMatches.has(fsPath)) {
-            vscode.commands.executeCommand("setContext", "dzdbgport.isLoadedFile", true);
-
+        if (findLoadedFile(uri.fsPath)) {
             return {
                 badge: "Z",
                 tooltip: "Loaded by DayZ",
@@ -843,25 +895,42 @@ class LoadedFileDecorationProvider implements vscode.FileDecorationProvider {
     }
 
     notifyChange() {
+        loadedFilesByPath = null;
         this._onDidChangeFileDecorations.fire(undefined); // Refresh all
     }
 }
 
-function findLoadedFileForUri(uri: vscode.Uri): string | null {
-    const input = path.normalize(uri.fsPath).toLowerCase();
-    const dataPath = pluginConfig().dataPath;
+function normalizePath(p: string): string {
+    return path.normalize(p.replace(/\//g, path.sep)).replace(/\\/g, "/").toLowerCase();
+}
 
-    for (const rawPath of loadedFiles.keys()) {
-        const cleaned = path.normalize(rawPath.replace(/\//g, path.sep));
-        const full = path.isAbsolute(cleaned)
-            ? cleaned
-            : path.resolve(dataPath, cleaned);
-        if (path.normalize(full).toLowerCase() === input) {
-            return rawPath;
+function findLoadedFile(fsPath: string): string | null {
+    if (!loadedFilesByPath) {
+        // asked for every visible file, so resolve the loaded paths only when they change
+        const dataPath = pluginConfig().dataPath;
+        loadedFilesByPath = new Map<string, string>();
+        for (const rawPath of loadedFiles.keys()) {
+            const normalized = normalizePath(rawPath);
+            loadedFilesByPath.set(normalized, rawPath);
+            if (!path.isAbsolute(normalized))
+                loadedFilesByPath.set(normalizePath(path.resolve(dataPath, normalized)), rawPath);
         }
     }
 
+    // the file can be opened from outside the data path, such as the folder that a link on P: points to,
+    // so look for the loaded path that matches the longest end of it
+    const parts = normalizePath(fsPath).split("/");
+    for (let i = 0; i < parts.length; i++) {
+        const loaded = loadedFilesByPath.get(parts.slice(i).join("/"));
+        if (loaded !== undefined)
+            return loaded;
+    }
+
     return null;
+}
+
+function findLoadedFileForUri(uri: vscode.Uri): string | null {
+    return findLoadedFile(uri.fsPath);
 }
 
 async function toggleDebugPort()
@@ -938,8 +1007,7 @@ async function dumpDiag(context: vscode.ExtensionContext) {
 }
 
 export async function activate(context: vscode.ExtensionContext) {
-
-    ensureLocalBinary
+    extensionContext = context;
 
     outputChannel = vscode.window.createOutputChannel("DayZ Debug Port");
     context.subscriptions.push(outputChannel);
@@ -993,6 +1061,13 @@ export async function activate(context: vscode.ExtensionContext) {
                 return;
             }
 
+            // the game compiles the file from disk
+            const document = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri!.toString());
+            if (document?.isDirty && !(await document.save())) {
+                showNotification(`❌ Cannot recompile "${path.basename(uri.fsPath)}": Could not save it`, 5000);
+                return;
+            }
+
             const loadedFile = findLoadedFileForUri(uri);
             if (!loadedFile) {
                 logPlugin(`Cannot recompile file ${uri.fsPath} because it isn't loaded by any game instance`);
@@ -1001,6 +1076,7 @@ export async function activate(context: vscode.ExtensionContext) {
             }
             
             if (sendWebSocketMessage({ type: "recompile", filename: loadedFile })) {
+                pendingRecompiles.set(loadedFile, Date.now());
                 logPlugin(`Recompiling ${uri.fsPath}`);
                 showNotification(`🛠️ Recompiling "${path.basename(uri.fsPath)}"...`, 5000);
             }
