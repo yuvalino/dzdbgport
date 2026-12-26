@@ -24,6 +24,8 @@ def run(cmd, cwd=None):
     subprocess.run(cmd, cwd=cwd, check=True)
 
 def main():
+    # the messages have emoji, which a redirected Windows console can't encode
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     current_hash = hash_source_files()
     binary_path = DIST_DIR / "dzdbgport.exe"
 
