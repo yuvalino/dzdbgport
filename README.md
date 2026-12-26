@@ -1,7 +1,24 @@
+<div align="center">
+
+<img alt="DayZ Debug Port" src="vscode/media/logo.png" width="96" height="96" />
+
 # DayZ Debug Port
 
-[![image](https://img.shields.io/pypi/v/dzdbgport.svg?logo=pypi&logoColor=white)](https://pypi.python.org/pypi/dzdbgport)
-[![Discord](https://img.shields.io/badge/Submit%20Feedback-7289DA?logo=discord&logoColor=white&label=&style=flat)](https://discord.gg/BVSeTgAgJw)
+**Debug DayZ mods from VSCode and AI agents - no Workbench required.**
+
+Run Enforce script in the running game, recompile files on the fly, and read the script log.
+
+[![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/yuvalino/dzdbgport?sort=semver)](https://github.com/yuvalino/dzdbgport/releases)
+[![PyPI](https://img.shields.io/pypi/v/dzdbgport.svg?logo=pypi&logoColor=white)](https://pypi.org/project/dzdbgport/)
+
+[VSCode extension](https://marketplace.visualstudio.com/items?itemName=yuval.dzdbgport) ·
+[Python package](https://pypi.org/project/dzdbgport/) ·
+[Quickstart video](https://www.youtube.com/watch?v=PI5-3fOhSI4)
+
+<a href="https://discord.gg/BVSeTgAgJw"><img alt="Join the DayZ Debug Port Discord" src="https://img.shields.io/badge/Discord-5865F2?logo=discord&amp;logoColor=white" /></a>
+
+</div>
 
 DayZ Debug Port is an unofficial project for DayZ modders to enable debugging outside the Workbench app that ships with DayZ tools.
 
