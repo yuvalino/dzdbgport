@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0] - Unreleased
+### Changed
+- Support DayZ 1.30, which changed the debug port protocol. Older game versions are no longer supported.
+
+### Added
+- MCP server in the Python package, to control the game from AI assistants.
+
+### Fixed
+- Recompiling a file that only some of the connected games loaded.
+- The game no longer hangs when it stops on a breakpoint.
+
 ## [0.3.0] - 2025-09-15
 ### Added
 - Support for multiple DayZ instances (including server).

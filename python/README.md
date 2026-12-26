@@ -4,7 +4,7 @@ DayZ Debug Port is an unofficial project for DayZ modders to enable debugging ou
 
 ## 🔧 Initial setup
 
-To have the game connect to the DayZ Debug Port, you'll need to run the **DayZDiag_x64.exe** executable instead of the vanilla **DayZ_x64.exe** binary. Once the game runs, it will auto-connect to the extension.
+To have the game connect to the DayZ Debug Port, you'll need to run the **DayZDiag_x64.exe** executable instead of the vanilla **DayZ_x64.exe** binary. Once the game runs, it will auto-connect to the extension. DayZ 1.30 or newer is required.
 
 ![dayzdiag](https://raw.githubusercontent.com/yuvalino/dzdbgport/refs/heads/main/resources/screen-dayzdiag.jpg)
 
@@ -28,3 +28,23 @@ The foundation for this extension is the Python package that can connect to the 
 This package is bundled as an exe with the extension and talks to it using a websocket. The package also has a debug console that provides lower-level access to the functionality exposed via the VSCode extension.
 
 ![console](https://raw.githubusercontent.com/yuvalino/dzdbgport/refs/heads/main/resources/screen-console.jpg)
+
+## 🤖 MCP Server
+
+The Python package also has an [MCP](https://modelcontextprotocol.io) server, so AI assistants can work with the running game:
+
+- `status`: list connected games
+- `exec_code`: run Enforce script and get what it logged
+- `recompile`: recompile a loaded file and get the compile errors
+- `find_files`: search the files loaded by the game
+- `get_logs`: read the script log
+
+To add it to Claude Code (needs [uv](https://docs.astral.sh/uv/)):
+
+`claude mcp add dzdbgport -- uvx --python 3.12 --from "dzdbgport[mcp]" dzdbgport-mcp`
+
+To run it from a clone of this repository, replace `dzdbgport[mcp]` with the full path of the `python` folder, for example `C:\dzdbgport\python[mcp]`.
+
+It works alongside the VSCode extension. If the extension isn't running, it starts the debug port server by itself and stops it on exit. If VSCode was using that server, run **DayZ Debug Port: Restart Server** to reconnect.
+
+**NOTE:** `exec_code` runs any script the assistant writes in your game.
