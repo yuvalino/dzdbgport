@@ -64,12 +64,32 @@ The Python package also has an [MCP](https://modelcontextprotocol.io) server, so
 - `find_files`: search the files loaded by the game
 - `get_logs`: read the script log
 
-To add it to Claude Code (needs [uv](https://docs.astral.sh/uv/)):
+Install it once (needs [uv](https://docs.astral.sh/uv/), or use `pipx install dzdbgport`):
 
-`claude mcp add dzdbgport -- uvx --python 3.12 --from "dzdbgport[mcp]" dzdbgport-mcp`
+```
+uv tool install dzdbgport
+```
 
-To run it from a clone of this repository, replace `dzdbgport[mcp]` with the full path of the `python` folder, for example `C:\dzdbgport\python[mcp]`.
+Then add it to your AI agent:
 
-It works alongside the VSCode extension. If the extension isn't running, it starts the debug port server by itself and stops it on exit. If VSCode was using that server, run **DayZ Debug Port: Restart Server** to reconnect.
+```
+claude mcp add dzdbgport -- dzdbgport-mcp
+codex mcp add dzdbgport -- dzdbgport-mcp
+gemini mcp add dzdbgport -- dzdbgport-mcp
+```
+
+For Cursor and other agents with a JSON config:
+
+```json
+{
+  "mcpServers": {
+    "dzdbgport": { "command": "dzdbgport-mcp" }
+  }
+}
+```
+
+`dzdbgport-mcp --version` checks the install. To install from a clone of this repository, run `uv tool install` with the path of the `python` folder instead.
+
+It works alongside the VSCode extension, and starts the debug port server by itself if needed. The server stops when neither of them uses it.
 
 **NOTE:** `exec_code` runs any script the assistant writes in your game.
